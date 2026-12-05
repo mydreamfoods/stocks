@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>Stock — Saraswati</title>
+<title>Production Planning — Saraswati</title>
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
@@ -261,6 +261,21 @@
   table.ptable tbody tr.has-qty:hover { background: #e6faec; }
   .ptable-scroll { max-height: 480px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
   .p-segment { font-size: 11px; color: var(--muted); }
+  .p-unit {
+    display: inline-block; margin-left: 6px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: 0.03em;
+    padding: 1px 7px; border-radius: 10px;
+    background: var(--accent-s); color: var(--accent);
+    border: 1px solid rgba(37,99,235,0.18);
+    vertical-align: middle;
+  }
+  .p-unit2 { background: var(--surface2); color: var(--muted); border-color: var(--border); margin-left: 4px; }
+  .unit-select {
+    margin-top: 4px; padding: 4px 22px 4px 8px; font-size: 11.5px;
+    border-radius: 7px; background-position: right 7px center; text-align: center;
+  }
+  .p-avail-unit { font-size: 10px; font-weight: 500; color: var(--muted); }
+  .qty-unit { display: block; text-align: center; font-size: 10.5px; color: var(--muted); margin-top: 3px; }
   .p-name { font-weight: 500; color: var(--text); word-break: break-word; }
   .p-avail {
     text-align: center;
@@ -296,6 +311,10 @@
   }
   .summary-total span { color: var(--accent); }
 
+  /* Embedded inside the dashboard: the dashboard has its own top bar */
+  body.embedded .header { display: none; }
+  body.embedded .container { margin-top: 14px; }
+
   @media (max-width: 640px) {
     .g3, .g2, .filter-row { grid-template-columns: 1fr; }
     .header { padding: 0 14px; height: 50px; }
@@ -330,7 +349,7 @@
 <div class="header">
   <div class="header-mark">🏭</div>
   <div>
-    <h1>Stock</h1>
+    <h1>Production Planning</h1>
     <p>Saraswati</p>
   </div>
   <span class="header-pill" id="entryTypePill" style="display:none;">ENTRY FORM</span>
@@ -418,7 +437,7 @@
 
       <div class="summary-bar">
         <span class="summary-count" id="summaryCount">0 products selected</span>
-        <span class="summary-total">Total Quantity: <span id="summaryTotal">0</span></span>
+        <span class="summary-total">Total: <span id="summaryTotal">0</span></span>
       </div>
     </div>
 
@@ -435,6 +454,14 @@
 <div id="toast"><span id="toastIcon">✓</span><span id="toastMsg"></span></div>
 
 <script>
+  // Running inside the dashboard's New Entry view?
+  const IS_EMBEDDED = (() => { try { return window.parent !== window; } catch (e) { return true; } })();
+  if (IS_EMBEDDED) document.body.classList.add('embedded');
+  function notifyDashboard() {
+    // Tell the dashboard a submission was saved so it reloads its numbers.
+    if (IS_EMBEDDED) { try { window.parent.postMessage({ type: 'stockEntrySaved' }, '*'); } catch (e) {} }
+  }
+
   const GAS_URL = 'https://script.google.com/macros/s/AKfycbysvaI3EJL-WpjtCIFE6C1jWYyjKBIMqlMsM40K-S4HCJyE0rl0LV5FXOM9DW94LhsR/exec';
 
   let allUsers    = [];
@@ -560,7 +587,7 @@
       allUsers    = uJson.users;
       allProducts = pJson.products;
       writeCache('sar_ppf_users_v1', allUsers);
-      writeCache('sar_ppf_products_v2', allProducts);
+      writeCache('sar_ppf_products_v6', allProducts);
       populateDropdowns();
       renderProductTable();
     } catch (e) { /* silent — the visible/cached data just stays as-is */ }
@@ -574,7 +601,7 @@
     eb.style.display = 'none';
 
     const cachedUsers    = readCache('sar_ppf_users_v1');
-    const cachedProducts = readCache('sar_ppf_products_v2');
+    const cachedProducts = readCache('sar_ppf_products_v6');
 
     if (cachedUsers && cachedProducts) {
       allUsers    = cachedUsers;
@@ -604,7 +631,7 @@
       allUsers    = uJson.users;
       allProducts = pJson.products;
       writeCache('sar_ppf_users_v1', allUsers);
-      writeCache('sar_ppf_products_v2', allProducts);
+      writeCache('sar_ppf_products_v6', allProducts);
       populateDropdowns();
 
       lb.style.display = 'none';
@@ -623,7 +650,8 @@
   // live, sheet-formula-maintained running balance), and each row's
   // Quantity input is capped at whatever remains.
   let currentEntryType = '';
-  let stockOutMap    = {}; // "segment||product" → current Quantity from Current Stock sheet
+  let stockOutMap    = {}; // "segment||product||unit" → current Quantity (per unit)
+  let stockUnitsByProduct = {}; // "segment||product" → units that have a stock row
   let stockLoaded      = false;
 
   // Tolerant of variants people actually put in the User sheet's
@@ -654,9 +682,40 @@
     return `${segment}||${product}`;
   }
 
-  function availableStockFor(segment, product) {
-    const key = stockKey(segment, product);
+  // ── Units ── each product offers Unit1/Unit2 from the Product tab; the
+  // user picks one per row. Stock is tracked per product + unit.
+  let unitSel = {}; // "segment||product" → unit the user picked
+
+  function normU(u) { return String(u == null ? '' : u).trim().toLowerCase(); }
+  function stockUnitKey(segment, product, unit) { return `${segment}||${product}||${normU(unit)}`; }
+  function productByKey(key) {
+    const [segment, product] = key.split('||');
+    return allProducts.find(p => p.segment === segment && p.product === product) || { segment, product, unit1: '', unit2: '' };
+  }
+  function unitOptions(p) {
+    const opts = [];
+    const add = u => { u = String(u || '').trim(); if (u && !opts.some(o => normU(o) === normU(u))) opts.push(u); };
+    add(p.unit1); add(p.unit2);
+    if (isStockOutEntry()) (stockUnitsByProduct[stockKey(p.segment, p.product)] || []).forEach(add);
+    return opts;
+  }
+  function chosenUnit(p) {
+    const key = stockKey(p.segment, p.product);
+    const opts = unitOptions(p);
+    if (unitSel[key] && opts.some(o => normU(o) === normU(unitSel[key]))) return unitSel[key];
+    if (isStockOutEntry()) {
+      const withStock = opts.find(u => availableStockFor(p.segment, p.product, u) > 0);
+      if (withStock) return withStock;
+    }
+    return opts[0] || '';
+  }
+
+  function availableStockFor(segment, product, unit) {
+    const key = stockUnitKey(segment, product, unit);
     return stockOutMap.hasOwnProperty(key) ? Math.max(0, stockOutMap[key]) : 0;
+  }
+  function hasAnyStock(p) {
+    return unitOptions(p).some(u => availableStockFor(p.segment, p.product, u) > 0);
   }
 
   async function refreshStockOutStock() {
@@ -668,12 +727,23 @@
       // moments ago, not a stale snapshot from before they were saved.
       const json = await safeFetch(`${GAS_URL}?action=getCurrentStock&nocache=1`, 3);
       stockOutMap = {};
+      stockUnitsByProduct = {};
+      // Each stock row carries both units: cur1 (Unit1) and cur2 (Unit2).
+      const addStock = (r, unit, qty) => {
+        if (!unit) return;
+        const k = stockUnitKey(r.segment, r.product, unit);
+        stockOutMap[k] = (stockOutMap[k] || 0) + (Number(qty) || 0);
+        const pk = stockKey(r.segment, r.product);
+        (stockUnitsByProduct[pk] = stockUnitsByProduct[pk] || []).push(unit);
+      };
       (json.rows || []).forEach(r => {
-        stockOutMap[stockKey(r.segment, r.product)] = Number(r.quantity) || 0;
+        addStock(r, r.unit1, r.cur1);
+        if (r.unit2 && normU(r.unit2) !== normU(r.unit1)) addStock(r, r.unit2, r.cur2);
       });
       stockLoaded = true;
     } catch (e) {
       stockOutMap = {};
+      stockUnitsByProduct = {};
       stockLoaded = false;
       toast('Could not load current stock — ' + e.message, 'fail');
     }
@@ -709,6 +779,7 @@
     const badge = document.getElementById('availHeader');
     const refreshBadge = document.getElementById('stockRefreshBadge');
     qtyMap = {};
+    unitSel = {};
     if (isStockOutEntry()) {
       refreshBadge.style.display = 'inline-block';
       badge.style.display = 'table-cell';
@@ -801,9 +872,17 @@
     const findHeader = (...cands) => headerKeys.find(h => cands.indexOf(normKey(h)) !== -1);
     const segH  = findHeader('segment');
     const prodH = findHeader('product');
+    // New dashboard export: Unit1 + "Unit1 Current Stock", Unit2 + "Unit2 Current Stock".
+    const u1H = findHeader('unit1'), q1H = findHeader('unit1 current stock');
+    const u2H = findHeader('unit2'), q2H = findHeader('unit2 current stock');
+    // Older export: one "Unit" + "Current Stock" column.
+    const unitH = findHeader('unit');
     const qtyH  = findHeader('current stock', 'current qty', 'quantity', 'closing stock');
+    const pairs = (q1H || q2H)
+      ? [[u1H, q1H, 'unit1'], [u2H, q2H, 'unit2']].filter(x => x[1])
+      : (qtyH ? [[unitH, qtyH, 'unit1']] : []);
 
-    if (!prodH || !qtyH) {
+    if (!prodH || !pairs.length) {
       statusEl.textContent = '⚠ Could not find "Product" and "Current Stock" columns in this file — make sure it\'s the Current Stock export.';
       toast('Unrecognized file format', 'fail');
       return;
@@ -816,7 +895,6 @@
       const prod = String(row[prodH] || '').trim();
       if (!prod) return;
       const seg = segH ? String(row[segH] || '').trim() : '';
-      const qty = Number(row[qtyH]) || 0;
 
       // Match against the live Product list by name (and segment, when the
       // file has one) rather than trusting the file's own spelling — the
@@ -825,12 +903,19 @@
         normKey(p.product) === normKey(prod) && (!seg || normKey(p.segment) === normKey(seg))
       );
       if (!match) match = allProducts.find(p => normKey(p.product) === normKey(prod));
-
       if (!match) { unmatched++; unmatchedNames.push(prod); return; }
-      if (qty <= 0) { skippedZero++; return; }
 
-      qtyMap[stockKey(match.segment, match.product)] = qty;
-      matched++;
+      let any = false;
+      pairs.forEach(([uH, qH, fallbackField]) => {
+        const qty = Number(row[qH]) || 0;
+        if (qty <= 0) return;
+        const fileUnit = uH ? String(row[uH] || '').trim() : '';
+        const unit = unitOptions(match).find(u => normU(u) === normU(fileUnit)) || match[fallbackField] || fileUnit;
+        if (!unit) return;
+        qtyMap[qtyKey(match.segment, match.product, unit)] = qty;
+        any = true;
+      });
+      if (any) matched++; else skippedZero++;
     });
 
     renderProductTable();
@@ -844,7 +929,13 @@
   }
 
   // ── Product table (all products at once) ────────────────
-  let qtyMap = {}; // "segment||product" → quantity entered (persists across filtering/search)
+  // "segment||product||unit" → quantity entered (persists across filtering/
+  // search/unit switching). One product can carry a Unit1 AND a Unit2
+  // quantity in the same submission — each is saved as its own row.
+  let qtyMap = {};
+  function qtyKey(segment, product, unit) { return `${segment}||${product}||${unit}`; }
+  function splitQtyKey(k) { const [segment, product, unit] = k.split('||'); return { segment, product, unit: unit || '' }; }
+  function productQtyKeys(p) { const pre = `${p.segment}||${p.product}||`; return Object.keys(qtyMap).filter(k => k.startsWith(pre)); }
 
   function renderProductTable() {
     const body       = document.getElementById('ptableBody');
@@ -860,7 +951,7 @@
 
     let list = allProducts.slice();
     if (isStockOutEntry()) {
-      list = list.filter(p => availableStockFor(p.segment, p.product) > 0);
+      list = list.filter(p => hasAnyStock(p));
     }
     if (segFilter) list = list.filter(p => p.segment === segFilter);
     if (search) list = list.filter(p => p.product.toLowerCase().includes(search) || p.segment.toLowerCase().includes(search));
@@ -877,11 +968,26 @@
 
     body.innerHTML = list.map(p => {
       const key   = stockKey(p.segment, p.product);
-      const val   = qtyMap.hasOwnProperty(key) ? qtyMap[key] : '';
-      const avail = isStockOutEntry() ? availableStockFor(p.segment, p.product) : null;
-      const rowHasQty = Number(val) > 0;
+      const unit  = chosenUnit(p);
+      const qk    = qtyKey(p.segment, p.product, unit);
+      const val   = qtyMap.hasOwnProperty(qk) ? qtyMap[qk] : '';
+      const opts  = unitOptions(p);
+      const avail = isStockOutEntry() ? availableStockFor(p.segment, p.product, unit) : null;
+      const esc   = k => k.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+      const jsKey = esc(key), jsQk = esc(qk);
+      const unitCtl = opts.length > 1
+        ? `<select class="unit-select" onchange="onUnitChange('${jsKey}', this)">${
+            opts.map((u, i) => {
+              const entered = qtyMap[qtyKey(p.segment, p.product, u)];
+              const tag = i === 0 ? 'U1' : i === 1 ? 'U2' : '';
+              return `<option value="${escapeHtmlLocal(u)}"${normU(u) === normU(unit) ? ' selected' : ''}>${tag ? tag + ' · ' : ''}${escapeHtmlLocal(u)}${
+                isStockOutEntry() ? ' (' + availableStockFor(p.segment, p.product, u) + ')' : ''}${entered ? ' ✓' + entered : ''}</option>`;
+            }).join('')
+          }</select>`
+        : (unit ? `<span class="qty-unit">${escapeHtmlLocal(unit)}</span>` : '');
+      const rowHasQty = productQtyKeys(p).length > 0;
       const availCell = isStockOutEntry()
-        ? `<td class="p-avail${avail === 0 ? ' zero' : ''}">${avail}</td>`
+        ? `<td class="p-avail${avail === 0 ? ' zero' : ''}">${avail}${unit ? `<div class="p-avail-unit">${escapeHtmlLocal(unit)}</div>` : ''}</td>`
         : '';
       const maxAttr = isStockOutEntry() ? `max="${avail}"` : '';
       return `<tr class="${rowHasQty ? 'has-qty' : ''}" data-key="${escapeHtmlLocal(key)}">
@@ -893,8 +999,9 @@
         <td>
           <input type="number" class="qty-input" min="0" ${maxAttr} placeholder="0"
             value="${val}"
-            oninput="onQtyInput('${key.replace(/'/g,"\\'")}', this)"
+            oninput="onQtyInput('${jsQk}', this)"
           />
+          ${unitCtl}
         </td>
       </tr>`;
     }).join('');
@@ -906,31 +1013,47 @@
     let raw = inputEl.value;
     let num = raw === '' ? '' : Math.max(0, Number(raw) || 0);
 
+    const { segment: kSeg, product: kProd, unit: u } = splitQtyKey(key);
     if (isStockOutEntry()) {
-      const [segment, product] = key.split('||');
-      const avail = availableStockFor(segment, product);
+      const avail = availableStockFor(kSeg, kProd, u);
       if (num !== '' && num > avail) {
         num = avail;
         inputEl.value = num;
-        toast(`Only ${avail} in stock — capped`, 'fail');
+        toast(`Only ${avail}${u ? ' ' + u : ''} in stock — capped`, 'fail');
       }
     }
 
-    if (num === '' || num === 0) {
-      delete qtyMap[key];
-      inputEl.closest('tr').classList.remove('has-qty');
-    } else {
-      qtyMap[key] = num;
-      inputEl.closest('tr').classList.add('has-qty');
+    if (num === '' || num === 0) delete qtyMap[key];
+    else qtyMap[key] = num;
+    const anyQty = productQtyKeys({ segment: kSeg, product: kProd }).length > 0;
+    inputEl.closest('tr').classList.toggle('has-qty', anyQty);
+    // keep the ✓ marker in the unit dropdown in step
+    const sel = inputEl.closest('td').querySelector('.unit-select');
+    if (sel) {
+      const opt = [...sel.options].find(o => normU(o.value) === normU(u));
+      if (opt) opt.textContent = opt.textContent.replace(/ ✓.*$/, '') + (num ? ' ✓' + num : '');
     }
     updateSummary();
+  }
+
+  // Switching unit just shows that unit's quantity box — anything already
+  // typed for the other unit is kept and submitted too.
+  function onUnitChange(key, sel) {
+    unitSel[key] = sel.value;
+    renderProductTable();
   }
 
   function updateSummary() {
     const keys  = Object.keys(qtyMap);
     const total = keys.reduce((sum, k) => sum + (Number(qtyMap[k]) || 0), 0);
-    document.getElementById('summaryCount').textContent = `${keys.length} product${keys.length === 1 ? '' : 's'} selected`;
-    document.getElementById('summaryTotal').textContent = total;
+    document.getElementById('summaryCount').textContent = `${keys.length} entr${keys.length === 1 ? 'y' : 'ies'} selected`;
+    const perUnit = {};
+    keys.forEach(k => {
+      const u = splitQtyKey(k).unit || '—';
+      perUnit[u] = (perUnit[u] || 0) + (Number(qtyMap[k]) || 0);
+    });
+    const parts = Object.keys(perUnit).map(u => `${+perUnit[u].toFixed(3)} ${u}`);
+    document.getElementById('summaryTotal').textContent = parts.length ? parts.join(' · ') : total;
     document.getElementById('submitBtn').disabled = keys.length === 0 || !document.getElementById('name').value;
   }
 
@@ -1005,22 +1128,29 @@
     // Re-validate Stock Out caps at submit time in case stock changed
     if (isStockOutEntry()) {
       for (const key of keys) {
-        const [segment, product] = key.split('||');
-        const avail = availableStockFor(segment, product);
+        const { segment: kSeg, product: kProd, unit: u } = splitQtyKey(key);
+        const avail = availableStockFor(kSeg, kProd, u);
         if ((Number(qtyMap[key]) || 0) > avail) {
-          toast(`Stock changed — ${product} now has only ${avail} available. Please review.`, 'fail');
+          toast(`Stock changed — ${kProd} now has only ${avail} ${u} available. Please review.`, 'fail');
           renderProductTable();
           return;
         }
       }
     }
 
+    const noUnit = keys.find(k => !splitQtyKey(k).unit);
+    if (noUnit) {
+      toast(`No unit set for ${noUnit.split('||')[1]} — add Unit1/Unit2 in the Product tab`, 'fail');
+      return;
+    }
+
     const entries = keys.map(key => {
-      const [segment, product] = key.split('||');
+      const { segment, product, unit } = splitQtyKey(key);
       return {
         date, name, email, entryType,
         segment, product,
-        quantity: Number(qtyMap[key]) || 0
+        quantity: Number(qtyMap[key]) || 0,
+        unit
       };
     });
 
@@ -1044,6 +1174,7 @@
       let msg = `${count} entr${count === 1 ? 'y' : 'ies'} submitted ✓`;
       if (result.skippedDuplicates) msg += ` (${result.skippedDuplicates} duplicate skipped)`;
       toast(msg, 'success');
+      notifyDashboard();
       if (isStockOutEntry()) await refreshStockOutStock(); // stock just moved — refresh it
       else renderProductTable();
     } catch (err) {
@@ -1060,6 +1191,7 @@
       return;
     }
     qtyMap = {};
+    unitSel = {};
     document.getElementById('date').value       = new Date().toISOString().split('T')[0];
     document.getElementById('name').value       = '';
     document.getElementById('email').value      = '';
